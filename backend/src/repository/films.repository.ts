@@ -51,4 +51,40 @@ export class FilmsRepository {
     }
     return film.schedule.map(toScheduleDto);
   }
+
+  async findSession(
+    filmId: string,
+    sessionId: string,
+  ): Promise<ScheduleDto | null> {
+    const schedule = await this.findSchedule(filmId);
+    return schedule?.find((session) => session.id === sessionId) ?? null;
+  }
+
+  // Занимает места, если сеанс найден и все места свободны
+  async addTakenSeats(
+    filmId: string,
+    sessionId: string,
+    seats: string[],
+  ): Promise<boolean> {
+    const result = await this.films.updateOne(
+      {
+        id: filmId,
+        schedule: { $elemMatch: { id: sessionId, taken: { $nin: seats } } },
+      },
+      { $push: { 'schedule.$.taken': { $each: seats } } },
+    );
+    return result.modifiedCount === 1;
+  }
+
+  // Освобождает места (используется для отката, если заказ не удалось создать)
+  async removeTakenSeats(
+    filmId: string,
+    sessionId: string,
+    seats: string[],
+  ): Promise<void> {
+    await this.films.updateOne(
+      { id: filmId, 'schedule.id': sessionId },
+      { $pullAll: { 'schedule.$.taken': seats } },
+    );
+  }
 }
