@@ -1,8 +1,4 @@
-import {
-  BadRequestException,
-  Injectable,
-  NotFoundException,
-} from '@nestjs/common';
+import { BadRequestException, Injectable } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 
 import { ListResponseDto } from '../films/dto/films.dto';
@@ -24,6 +20,11 @@ export class OrderService {
     const tickets = dto?.tickets;
     if (!Array.isArray(tickets) || tickets.length === 0) {
       throw new BadRequestException('В заказе нет билетов');
+    }
+    if (!tickets.every((ticket) => this.isValidTicket(ticket))) {
+      throw new BadRequestException(
+        'У каждого билета должны быть film, session, row и seat',
+      );
     }
 
     // Проверяет все билеты
@@ -58,6 +59,20 @@ export class OrderService {
     return { total: items.length, items };
   }
 
+  // Проверяет, что в билете есть все поля нужных типов
+  private isValidTicket(ticket: TicketDto): boolean {
+    return (
+      typeof ticket === 'object' &&
+      ticket !== null &&
+      typeof ticket.film === 'string' &&
+      ticket.film !== '' &&
+      typeof ticket.session === 'string' &&
+      ticket.session !== '' &&
+      Number.isInteger(ticket.row) &&
+      Number.isInteger(ticket.seat)
+    );
+  }
+
   // Группирует места по сеансам и не дает выбрать одно место дважды в заказе
   private groupBySession(tickets: TicketDto[]): SessionSeats[] {
     const groups = new Map<string, SessionSeats>();
@@ -86,18 +101,15 @@ export class OrderService {
   private async checkSeats({ film, session, seats }: SessionSeats) {
     const schedule = await this.filmsRepository.findSession(film, session);
     if (!schedule) {
-      throw new NotFoundException(`Сеанс ${session} фильма ${film} не найден`);
+      throw new BadRequestException(
+        `Сеанс ${session} фильма ${film} не найден`,
+      );
     }
 
     for (const seatKey of seats) {
       const [row, seat] = seatKey.split(':').map(Number);
       const inHall =
-        Number.isInteger(row) &&
-        Number.isInteger(seat) &&
-        row >= 1 &&
-        row <= schedule.rows &&
-        seat >= 1 &&
-        seat <= schedule.seats;
+        row >= 1 && row <= schedule.rows && seat >= 1 && seat <= schedule.seats;
       if (!inHall) {
         throw new BadRequestException(`Места ${seatKey} нет в зале`);
       }

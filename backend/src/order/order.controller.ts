@@ -1,4 +1,4 @@
-import { Body, Controller, Post } from '@nestjs/common';
+import { Body, Controller, HttpCode, HttpStatus, Post } from '@nestjs/common';
 
 import { OrderService } from './order.service';
 import { ListResponseDto } from '../films/dto/films.dto';
@@ -10,6 +10,7 @@ export class OrderController {
 
   // Эндпоинт POST /order
   @Post()
+  @HttpCode(HttpStatus.OK)
   create(
     @Body() dto: CreateOrderDto,
   ): Promise<ListResponseDto<OrderResultDto>> {
