@@ -28,8 +28,9 @@ export class HttpExceptionFilter implements ExceptionFilter {
       return body;
     }
     const { message } = body as { message?: string | string[] };
+    // ValidationPipe присылает массив сообщений, одинаковые убираем
     if (Array.isArray(message)) {
-      return message.join(', ');
+      return [...new Set(message)].join(', ');
     }
     return message ?? exception.message;
   }

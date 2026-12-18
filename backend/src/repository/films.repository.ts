@@ -1,11 +1,23 @@
-import { Inject, Injectable } from '@nestjs/common';
-import mongoose, { Model } from 'mongoose';
+import { Injectable } from '@nestjs/common';
+import { InjectRepository } from '@nestjs/typeorm';
+import { isUUID, validate } from 'class-validator';
+import { DataSource, Repository } from 'typeorm';
 
 import { FilmDto, ScheduleDto } from '../films/dto/films.dto';
-import { DATABASE_CONNECTION } from './database.provider';
-import { FilmEntity, FilmSchema, ScheduleEntity } from './films.schema';
+import { Film } from '../films/entities/film.entity';
+import { Schedule } from '../films/entities/schedule.entity';
 
-export function toFilmDto(film: FilmEntity): FilmDto {
+// Места одного сеанса, которые нужно занять в рамках заказа
+export interface SessionSeats {
+  film: string;
+  session: string;
+  seats: string[];
+}
+
+// Проверка мест перед записью
+export type SeatsCheck = (session: ScheduleDto | null, seats: string[]) => void;
+
+export function toFilmDto(film: Film): FilmDto {
   return {
     id: film.id,
     rating: film.rating,
@@ -19,7 +31,7 @@ export function toFilmDto(film: FilmEntity): FilmDto {
   };
 }
 
-export function toScheduleDto(session: ScheduleEntity): ScheduleDto {
+export function toScheduleDto(session: Schedule): ScheduleDto {
   return {
     id: session.id,
     daytime: session.daytime,
@@ -33,58 +45,70 @@ export function toScheduleDto(session: ScheduleEntity): ScheduleDto {
 
 @Injectable()
 export class FilmsRepository {
-  private readonly films: Model<FilmEntity>;
-
-  constructor(@Inject(DATABASE_CONNECTION) connection: typeof mongoose) {
-    this.films = connection.model<FilmEntity>('Film', FilmSchema, 'films');
-  }
+  constructor(
+    private readonly dataSource: DataSource,
+    @InjectRepository(Film) private readonly films: Repository<Film>,
+  ) {}
 
   async findAll(): Promise<FilmDto[]> {
-    const films = await this.films.find().lean<FilmEntity[]>();
+    const films = await this.films.find({ order: { id: 'ASC' } });
     return films.map(toFilmDto);
   }
 
   async findSchedule(filmId: string): Promise<ScheduleDto[] | null> {
-    const film = await this.films.findOne({ id: filmId }).lean<FilmEntity>();
-    if (!film) {
+    if (!isUUID(filmId)) {
       return null;
     }
-    return film.schedule.map(toScheduleDto);
+    const film = await this.films.findOne({
+      where: { id: filmId },
+      relations: { schedule: true },
+      order: { schedule: { daytime: 'ASC' } },
+    });
+    return film ? film.schedule.map(toScheduleDto) : null;
   }
 
-  async findSession(
-    filmId: string,
-    sessionId: string,
-  ): Promise<ScheduleDto | null> {
-    const schedule = await this.findSchedule(filmId);
-    return schedule?.find((session) => session.id === sessionId) ?? null;
-  }
-
-  // Занимает места, если сеанс найден и все места свободны
-  async addTakenSeats(
-    filmId: string,
-    sessionId: string,
-    seats: string[],
-  ): Promise<boolean> {
-    const result = await this.films.updateOne(
-      {
-        id: filmId,
-        schedule: { $elemMatch: { id: sessionId, taken: { $nin: seats } } },
-      },
-      { $push: { 'schedule.$.taken': { $each: seats } } },
+  async takeSeats(groups: SessionSeats[], check: SeatsCheck): Promise<void> {
+    const sorted = [...groups].sort((a, b) =>
+      a.session.localeCompare(b.session),
     );
-    return result.modifiedCount === 1;
+
+    const queryRunner = this.dataSource.createQueryRunner();
+    await queryRunner.connect();
+    await queryRunner.startTransaction();
+    try {
+      for (const { film, session, seats } of sorted) {
+        const schedule = await this.lockSession(queryRunner.manager, {
+          film,
+          session,
+        });
+        check(schedule ? toScheduleDto(schedule) : null, seats);
+
+        schedule.taken = [...schedule.taken, ...seats];
+        const errors = await validate(schedule);
+        if (errors.length > 0) {
+          throw new Error(`Некорректные данные сеанса ${schedule.id}`);
+        }
+        await queryRunner.manager.save(schedule);
+      }
+      await queryRunner.commitTransaction();
+    } catch (err) {
+      await queryRunner.rollbackTransaction();
+      throw err;
+    } finally {
+      await queryRunner.release();
+    }
   }
 
-  // Освобождает места (используется для отката, если заказ не удалось создать)
-  async removeTakenSeats(
-    filmId: string,
-    sessionId: string,
-    seats: string[],
-  ): Promise<void> {
-    await this.films.updateOne(
-      { id: filmId, 'schedule.id': sessionId },
-      { $pullAll: { 'schedule.$.taken': seats } },
-    );
+  private async lockSession(
+    manager: DataSource['manager'],
+    { film, session }: { film: string; session: string },
+  ): Promise<Schedule | null> {
+    if (!isUUID(film) || !isUUID(session)) {
+      return null;
+    }
+    return manager.findOne(Schedule, {
+      where: { id: session, filmId: film },
+      lock: { mode: 'pessimistic_write' },
+    });
   }
 }
