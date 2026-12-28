@@ -1,76 +1,29 @@
 import { BadRequestException, Injectable } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 
-import { ListResponseDto } from '../films/dto/films.dto';
-import { FilmsRepository } from '../repository/films.repository';
+import { ListResponseDto, ScheduleDto } from '../films/dto/films.dto';
+import { FilmsRepository, SessionSeats } from '../repository/films.repository';
 import { CreateOrderDto, OrderResultDto, TicketDto } from './dto/order.dto';
-
-// Места одного сеанса, которые нужно занять в рамках заказа
-interface SessionSeats {
-  film: string;
-  session: string;
-  seats: string[];
-}
 
 @Injectable()
 export class OrderService {
   constructor(private readonly filmsRepository: FilmsRepository) {}
 
+  // Формат данных заказа проверяет ValidationPipe по декораторам CreateOrderDto
   async create(dto: CreateOrderDto): Promise<ListResponseDto<OrderResultDto>> {
-    const tickets = dto?.tickets;
-    if (!Array.isArray(tickets) || tickets.length === 0) {
-      throw new BadRequestException('В заказе нет билетов');
-    }
-    if (!tickets.every((ticket) => this.isValidTicket(ticket))) {
-      throw new BadRequestException(
-        'У каждого билета должны быть film, session, row и seat',
-      );
-    }
+    const groups = this.groupBySession(dto.tickets);
 
-    // Проверяет все билеты
-    const groups = this.groupBySession(tickets);
-    for (const group of groups) {
-      await this.checkSeats(group);
-    }
-
-    // Занимает места, при ошибке откатывает уже занятые
-    const done: SessionSeats[] = [];
-    for (const group of groups) {
-      const ok = await this.filmsRepository.addTakenSeats(
-        group.film,
-        group.session,
-        group.seats,
-      );
-      if (!ok) {
-        for (const prev of done) {
-          await this.filmsRepository.removeTakenSeats(
-            prev.film,
-            prev.session,
-            prev.seats,
-          );
-        }
-        throw new BadRequestException('Выбранные места уже заняты');
-      }
-      done.push(group);
-    }
+    // Проверяет и занимает места одной транзакцией
+    await this.filmsRepository.takeSeats(groups, (session, seats) =>
+      this.checkSeats(session, seats),
+    );
 
     // Присваивает каждому билету id
-    const items = tickets.map((ticket) => ({ ...ticket, id: randomUUID() }));
+    const items = dto.tickets.map((ticket) => ({
+      ...ticket,
+      id: randomUUID(),
+    }));
     return { total: items.length, items };
-  }
-
-  // Проверяет, что в билете есть все поля нужных типов
-  private isValidTicket(ticket: TicketDto): boolean {
-    return (
-      typeof ticket === 'object' &&
-      ticket !== null &&
-      typeof ticket.film === 'string' &&
-      ticket.film !== '' &&
-      typeof ticket.session === 'string' &&
-      ticket.session !== '' &&
-      Number.isInteger(ticket.row) &&
-      Number.isInteger(ticket.seat)
-    );
   }
 
   // Группирует места по сеансам и не дает выбрать одно место дважды в заказе
@@ -98,12 +51,9 @@ export class OrderService {
   }
 
   // Проверяет, что сеанс существует, места есть в зале и они свободны
-  private async checkSeats({ film, session, seats }: SessionSeats) {
-    const schedule = await this.filmsRepository.findSession(film, session);
+  private checkSeats(schedule: ScheduleDto | null, seats: string[]): void {
     if (!schedule) {
-      throw new BadRequestException(
-        `Сеанс ${session} фильма ${film} не найден`,
-      );
+      throw new BadRequestException('Сеанс не найден');
     }
 
     for (const seatKey of seats) {
